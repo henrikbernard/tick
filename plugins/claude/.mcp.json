@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tick": {
+      "command": "tick",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

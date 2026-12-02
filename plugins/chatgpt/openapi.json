@@ -1,0 +1,758 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "tick Database & Data-Lake Discovery API",
+    "version": "0.8.0",
+    "description": "Read-only schema, lineage, verified join-path, PII/governance, and Databricks/Snowflake/dbt code-generation API powered by tick. PII, ITAR, and commercial-sensitive values are redacted by default."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8765"
+    }
+  ],
+  "paths": {
+    "/api/v1/sources": {
+      "get": {
+        "operationId": "listSources",
+        "summary": "List loaded tick discovery sources",
+        "description": "List all loaded tick discovery sources (databases, file lakes, and snapshots) along with server capabilities (live discovery enabled, PII redaction policy).",
+        "responses": {
+          "200": {
+            "description": "Loaded sources and security policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/overview": {
+      "post": {
+        "operationId": "getOverview",
+        "summary": "Get database/file-lake overview and alerts",
+        "description": "Return database/file-lake overview KPIs, schema summaries, CDC database audit, health score, platform warning counts, and top high/medium quality & governance alerts.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tables/list": {
+      "post": {
+        "operationId": "listTables",
+        "summary": "Filter and list discovered tables/views",
+        "description": "List discovered tables and views with compact metadata (role, row count, PK, CDC status, health score, PII/governance/OT/BOM flags). Supports rich filtering for large schemas.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "schema": {
+                    "type": "string",
+                    "description": "Filter by schema name or glob pattern (e.g. 'erp*')."
+                  },
+                  "search": {
+                    "type": "string",
+                    "description": "Case-insensitive substring match on table name, semantic name, description, or column names."
+                  },
+                  "entity_role": {
+                    "type": "string",
+                    "enum": [
+                      "fact",
+                      "dimension",
+                      "event_log",
+                      "bridge",
+                      "reference",
+                      "staging",
+                      "view",
+                      "unknown"
+                    ],
+                    "description": "Filter by classified entity role."
+                  },
+                  "has_pii": {
+                    "type": "boolean",
+                    "description": "Filter tables that do/do not contain PII columns."
+                  },
+                  "has_governance": {
+                    "type": "boolean",
+                    "description": "Filter tables with governance findings (plant isolation, commercial, ITAR)."
+                  },
+                  "has_telemetry": {
+                    "type": "boolean",
+                    "description": "Filter OT historian / PLC telemetry tables."
+                  },
+                  "has_hierarchy": {
+                    "type": "boolean",
+                    "description": "Filter recursive BOM / lot / asset hierarchy tables."
+                  },
+                  "cdc_status": {
+                    "type": "string",
+                    "enum": [
+                      "ready",
+                      "needs_config",
+                      "blocked",
+                      "not_applicable"
+                    ]
+                  },
+                  "include_empty": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include 0-row tables (default true)."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 50
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tables/describe": {
+      "post": {
+        "operationId": "describeTable",
+        "summary": "Get full table profile & column stats",
+        "description": "Get the full profile of a single table or view: columns, types (raw/canonical/Spark/Snowflake), statistics, PII & governance findings, legacy dates, PKs/FKs/indexes, CDC readiness, Delta & Snowflake compatibility issues, OT telemetry, BOM hierarchy, and ingestion recommendations.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "table": {
+                    "type": "string",
+                    "description": "Table full_name (e.g. 'main.work_orders'), short name, or ERP semantic name."
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "column_filter": {
+                    "type": "string",
+                    "description": "Optional substring filter to return only matching columns."
+                  },
+                  "include_view_sql": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include raw view SQL definition if object is a view."
+                  }
+                },
+                "required": [
+                  "table"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/columns/search": {
+      "post": {
+        "operationId": "searchColumns",
+        "summary": "Search columns across all tables",
+        "description": "Search columns across all tables by name, semantic name, description, canonical type, PII category, governance category, or legacy date encoding.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "query": {
+                    "type": "string",
+                    "description": "Case-insensitive substring match against column name, semantic_name, or description."
+                  },
+                  "canonical_type": {
+                    "type": "string",
+                    "description": "Filter by canonical type (e.g. 'timestamp', 'decimal', 'string')."
+                  },
+                  "pii_category": {
+                    "type": "string",
+                    "description": "Filter by PII category (e.g. 'email', 'ssn', 'phone', 'date_of_birth')."
+                  },
+                  "governance_category": {
+                    "type": "string",
+                    "enum": [
+                      "plant_isolation_key",
+                      "commercial_sensitive",
+                      "ip_or_export_controlled"
+                    ]
+                  },
+                  "has_legacy_date": {
+                    "type": "boolean",
+                    "description": "Filter columns detected as legacy ERP date/time encodings."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/relationships": {
+      "post": {
+        "operationId": "getRelationships",
+        "summary": "Inspect FKs and shortest join paths",
+        "description": "Inspect explicit foreign keys and value-verified inferred relationships. When both `from_table` and `to_table` are given, computes the shortest verified join path.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "table": {
+                    "type": "string",
+                    "description": "Filter relationships touching this table (as source or target)."
+                  },
+                  "from_table": {
+                    "type": "string",
+                    "description": "Start table for shortest join-path search (use with `to_table`)."
+                  },
+                  "to_table": {
+                    "type": "string",
+                    "description": "End table for shortest join-path search (use with `from_table`)."
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "explicit_fk",
+                      "inferred_name_and_values",
+                      "inferred_name"
+                    ]
+                  },
+                  "min_confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.0
+                  },
+                  "max_hops": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8,
+                    "default": 4
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lineage": {
+      "post": {
+        "operationId": "getLineage",
+        "summary": "Trace upstream and downstream lineage",
+        "description": "Trace upstream and/or downstream table and view lineage from a table using view SQL dependencies and/or foreign-key edges.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "table": {
+                    "type": "string",
+                    "description": "Starting table/view full_name, short name, or semantic name."
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "direction": {
+                    "type": "string",
+                    "enum": [
+                      "upstream",
+                      "downstream",
+                      "both"
+                    ],
+                    "default": "both"
+                  },
+                  "max_depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 5
+                  },
+                  "include_fk_edges": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include FK relationship edges alongside view SQL dependencies."
+                  }
+                },
+                "required": [
+                  "table"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/governance": {
+      "post": {
+        "operationId": "getGovernanceReport",
+        "summary": "Get PII, ITAR, CDC & quality report",
+        "description": "Summarize PII findings, manufacturing governance policies (plant row filters, commercial masks, ITAR/IP tags), CDC blockers, Delta/Snowflake compatibility issues, and quality issues.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "table": {
+                    "type": "string",
+                    "description": "Optional table filter."
+                  },
+                  "severity": {
+                    "type": "string",
+                    "enum": [
+                      "high",
+                      "medium",
+                      "low"
+                    ],
+                    "description": "Optional exact severity filter ('high', 'medium', or 'low') for quality & platform issues."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/code/generate": {
+      "post": {
+        "operationId": "generateCode",
+        "summary": "Render Databricks/Snowflake/dbt/Contract code",
+        "description": "Render production Databricks, Snowflake, dbt, Data Contract, Semantic Layer, or Markdown artifacts in-memory from a loaded discovery source.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "artifact": {
+                    "type": "string",
+                    "enum": [
+                      "cortex_analyst",
+                      "databricks_autoloader",
+                      "databricks_genie_context",
+                      "databricks_gold_hierarchies",
+                      "databricks_metric_views",
+                      "databricks_sizing",
+                      "dbt_macros",
+                      "dbt_profiles_yml",
+                      "dbt_project_yml",
+                      "dbt_sources",
+                      "dqx_checks",
+                      "lakeflow_pipeline",
+                      "markdown_report",
+                      "odcs_contract",
+                      "snowflake_ddl",
+                      "snowflake_dmf",
+                      "snowflake_dynamic_tables",
+                      "snowflake_file_ingest",
+                      "snowflake_gold_hierarchies",
+                      "snowflake_sizing",
+                      "unity_catalog_ddl"
+                    ],
+                    "description": "Which artifact to generate."
+                  },
+                  "source": {
+                    "type": "string",
+                    "description": "Loaded source name (optional if only 1 source is loaded)."
+                  },
+                  "max_chars": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 200000,
+                    "default": 40000
+                  }
+                },
+                "required": [
+                  "artifact"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diff": {
+      "post": {
+        "operationId": "diffSources",
+        "summary": "Diff two loaded snapshots for schema drift",
+        "description": "Compare two loaded discovery sources/snapshots for breaking schema changes, added/removed tables, column type narrowings, PK changes, newly detected PII, and metric drifts.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "before_source": {
+                    "type": "string",
+                    "description": "Baseline loaded source name."
+                  },
+                  "after_source": {
+                    "type": "string",
+                    "description": "New/comparison loaded source name."
+                  }
+                },
+                "required": [
+                  "before_source",
+                  "after_source"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/harmonize": {
+      "post": {
+        "operationId": "harmonizeSources",
+        "summary": "Harmonize schemas across multiple plants",
+        "description": "Harmonize schemas across 2+ loaded plant/site sources, detecting column/type/PK drift and optionally generating unified multi-plant Databricks or Snowflake UNION ALL SQL.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sources": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 2,
+                    "description": "List of 2+ loaded source names (defaults to all loaded sources if omitted and >=2 exist)."
+                  },
+                  "target_platform": {
+                    "type": "string",
+                    "enum": [
+                      "databricks",
+                      "snowflake"
+                    ],
+                    "default": "databricks"
+                  },
+                  "catalog": {
+                    "type": "string",
+                    "default": "manufacturing",
+                    "description": "Target catalog (Databricks) or database (Snowflake)."
+                  },
+                  "bronze_schema": {
+                    "type": "string",
+                    "default": "bronze"
+                  },
+                  "use_glossary": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Match heterogeneous ERP/MES table & column names via semantic glossary."
+                  },
+                  "include_sql": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include full unified UNION ALL SQL in the response."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful JSON response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or source/table lookup error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ]
+}

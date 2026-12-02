@@ -7,6 +7,12 @@ from tick.engine import discover_database
 from tick.harmonize import harmonize_snapshots
 from tick.mcp_server import TickMcpServer
 from tick.models import DiscoveryConfig, DiscoveryResult, HarmonizationReport, SnapshotDiff
+from tick.plugins import (
+    export_chatgpt_plugin,
+    export_claude_plugin,
+    export_gemini_plugin,
+    export_plugins,
+)
 
 __all__ = [
     "__version__",
@@ -19,4 +25,8 @@ __all__ = [
     "diff_snapshots",
     "harmonize_snapshots",
     "load_snapshot",
+    "export_plugins",
+    "export_claude_plugin",
+    "export_gemini_plugin",
+    "export_chatgpt_plugin",
 ]

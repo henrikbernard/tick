@@ -167,6 +167,33 @@ Generate a ready-to-paste client configuration snippet with:
 tick mcp --snapshot ./ohio-discovery/snapshot.json --print-config
 ```
 
+Or run the **Streamable HTTP MCP + OpenAPI 3.1 REST server** (for ChatGPT Remote MCP Connectors & Custom GPT Actions):
+
+```bash
+export TICK_MCP_AUTH_TOKEN="replace-with-strong-random-token"
+tick mcp --transport http --host 127.0.0.1 --port 8765 --snapshot ohio=./ohio-discovery/snapshot.json
+```
+
+---
+
+## AI Plugins & Extensions (Claude, ChatGPT, Gemini)
+
+Ready-to-install plugin bundles live under [`plugins/`](plugins/) and can be customized for your snapshots or hosted URL with `tick plugin`:
+
+| Platform | Bundle Path | What's Included | Quick Install |
+|---|---|---|---|
+| **Claude** (Claude Code & Claude Desktop) | [`plugins/claude/`](plugins/claude/) | `.claude-plugin/plugin.json`, `.mcp.json`, `claude_desktop_config.json`, `tick-discovery` Skill, `/tick:tick-{discover,audit,harmonize}` commands | `claude --plugin-dir ./plugins/claude` |
+| **Gemini & Antigravity** | [`plugins/gemini/`](plugins/gemini/) | `gemini-extension.json`, `plugin.json`, `mcp_config.json`, `GEMINI.md`, `rules/AGENTS.md`, `tick-discovery` Skill, TOML slash commands | `gemini extensions install ./plugins/gemini` (or copy into `.agents/plugins/tick/`) |
+| **ChatGPT & Codex CLI** | [`plugins/chatgpt/`](plugins/chatgpt/) | `connector_config.json` (Streamable HTTP `/mcp`), `openapi.json` (OpenAPI 3.1 Custom GPT Actions), `gpt_instructions.md`, `codex_config.toml` | Start `tick mcp --transport http` and connect `/mcp` or import `openapi.json` |
+
+Generate custom bundles pre-wired with your own snapshots or hosted HTTPS URL:
+
+```bash
+tick plugin --platform all -o ./my-plugins \
+  --snapshot ohio=./ohio-discovery/snapshot.json \
+  --server-url https://tick.example.com
+```
+
 ---
 
 ## Output Bundle (`tick discover -o <dir>`)

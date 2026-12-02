@@ -1,0 +1,16 @@
+{
+  "name": "tick Database Discovery",
+  "version": "0.8.0",
+  "description": "Read-only database & data-lake schema, lineage, verified join-path, PII/ITAR governance, multi-plant harmonization, and Databricks/Snowflake/dbt code generation MCP server.",
+  "transport": "streamable-http",
+  "mcp_endpoint": "http://127.0.0.1:8765/mcp",
+  "openapi_url": "http://127.0.0.1:8765/openapi.json",
+  "health_url": "http://127.0.0.1:8765/health",
+  "authentication": {
+    "type": "bearer",
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "env_var": "TICK_MCP_AUTH_TOKEN"
+  },
+  "pii_redaction_active": true
+}

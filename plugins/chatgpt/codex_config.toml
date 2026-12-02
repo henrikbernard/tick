@@ -1,0 +1,4 @@
+# Add this block to ~/.codex/config.toml (or .codex/config.toml)
+[mcp_servers.tick]
+command = "tick"
+args = ["mcp"]

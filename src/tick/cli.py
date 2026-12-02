@@ -613,6 +613,24 @@ def mcp(
         "-t",
         help="Pre-discover a DB URL, local DB, or file-lake path at startup (repeatable; supports `alias=target`).",
     ),
+    transport: Literal["stdio", "http"] = typer.Option(
+        "stdio",
+        "--transport",
+        help="MCP transport: stdio (Claude/Gemini/Cursor/Codex) or http (ChatGPT Remote MCP & OpenAPI Actions).",
+    ),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host when --transport http (default: 127.0.0.1)."),
+    port: int = typer.Option(8765, "--port", min=1, max=65535, help="Bind port when --transport http."),
+    auth_token: Optional[str] = typer.Option(
+        None,
+        "--auth-token",
+        envvar="TICK_MCP_AUTH_TOKEN",
+        help="Bearer token for --transport http (also reads TICK_MCP_AUTH_TOKEN env var).",
+    ),
+    public_url: Optional[str] = typer.Option(
+        None,
+        "--public-url",
+        help="Public HTTPS base URL advertised in /openapi.json when behind a proxy/tunnel.",
+    ),
     profile: ProfileMode = typer.Option(
         "fast", "--profile", "-p", help="Profiling depth for `--target` startup discovery: none | fast | full."
     ),
@@ -634,7 +652,7 @@ def mcp(
         help="Print a ready-to-paste `mcpServers` JSON snippet for Claude Desktop / Cursor / Antigravity and exit.",
     ),
 ) -> None:
-    """Start the Model Context Protocol (MCP) stdio server for AI coding and analytics agents."""
+    """Start the Model Context Protocol (MCP) stdio or Streamable HTTP server for AI agents."""
     import json
     import sys
 
@@ -660,7 +678,7 @@ def mcp(
     live_enabled = (
         allow_live_discovery
         if allow_live_discovery is not None
-        else (not snapshot and not target)
+        else (transport == "stdio" and not snapshot and not target)
     )
     server = TickMcpServer(
         allow_live_discovery=live_enabled,
@@ -708,9 +726,83 @@ def mcp(
             raise typer.Exit(code=1)
 
     try:
-        server.serve_stdio()
+        if transport == "http":
+            server.serve_http(
+                host=host,
+                port=port,
+                auth_token=auth_token,
+                public_url=public_url,
+            )
+        else:
+            server.serve_stdio()
     except KeyboardInterrupt:
         return
+
+
+@app.command()
+def plugin(
+    out_dir: Path = typer.Option(
+        Path("plugins"),
+        "--out-dir",
+        "-o",
+        help="Destination directory for generated plugin bundle(s).",
+    ),
+    platform: Literal["claude", "chatgpt", "gemini", "all"] = typer.Option(
+        "all",
+        "--platform",
+        "-p",
+        help="Target AI platform: claude | chatgpt | gemini | all.",
+    ),
+    snapshot: list[str] = typer.Option(
+        [],
+        "--snapshot",
+        "-s",
+        help="Pre-wire snapshot.json path(s) into generated MCP configs (repeatable; optional `alias=path.json`).",
+    ),
+    target: list[str] = typer.Option(
+        [],
+        "--target",
+        "-t",
+        help="Pre-wire target DB/file-lake path(s) into generated MCP configs (repeatable).",
+    ),
+    server_url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--server-url",
+        help="Base HTTPS/HTTP URL for ChatGPT Remote MCP Connector & OpenAPI schema.",
+    ),
+    no_auth: bool = typer.Option(
+        False,
+        "--no-auth",
+        help="Omit Bearer auth requirement in generated ChatGPT OpenAPI / connector manifests (local dev only).",
+    ),
+    allow_live_discovery: Optional[bool] = typer.Option(
+        None,
+        "--allow-live-discovery/--no-live-discovery",
+        help="Explicitly set live discovery flag in generated stdio MCP configs.",
+    ),
+    allow_raw_pii: bool = typer.Option(
+        False,
+        "--allow-raw-pii",
+        help="Include --allow-raw-pii in generated MCP configs (off by default).",
+    ),
+) -> None:
+    """Export ready-to-install plugin/extension bundles for Claude, ChatGPT, and Gemini / Antigravity."""
+    from tick.plugins import export_plugins
+
+    written = export_plugins(
+        out_dir=out_dir,
+        platform=platform,
+        server_url=server_url,
+        require_auth=not no_auth,
+        snapshots=snapshot,
+        targets=target,
+        allow_live_discovery=allow_live_discovery,
+        allow_raw_pii=allow_raw_pii,
+    )
+    console.print("[bold green]Exported tick plugin bundles:[/bold green]")
+    for plat_name, files in written.items():
+        bundle_dir = (out_dir / plat_name) if platform == "all" else out_dir
+        console.print(f"  • [bold cyan]{plat_name}[/bold cyan] ({len(files)} files) → {escape(str(bundle_dir.resolve()))}")
 
 
 @app.command()
