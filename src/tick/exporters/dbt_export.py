@@ -24,6 +24,7 @@ from tick.exporters.gold_sql import (
     get_hierarchy_tables,
 )
 from tick.models import ColumnInfo, DiscoveryResult, RelationshipInfo, TableInfo
+from tick.pii import is_shareable_value
 
 _SIMPLE_DBT_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _BACKTICK_DIALECTS = {"databricks", "spark", "bigquery", "mysql", "mariadb"}
@@ -1271,7 +1272,7 @@ def render_dbt_silver_models_yml(
                 safe_vals = [
                     str(v.value)
                     for v in col.profile.top_values[: col.profile.distinct_count]
-                    if str(v.value) and "[REDACTED]" not in str(v.value)
+                    if str(v.value) and is_shareable_value(str(v.value))
                 ]
                 if len(safe_vals) == col.profile.distinct_count:
                     tests.append({"accepted_values": {"values": safe_vals}})

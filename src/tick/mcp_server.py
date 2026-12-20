@@ -53,13 +53,14 @@ from tick.exporters import (
 from tick.harmonize import harmonize_snapshots
 from tick.models import (
     ColumnInfo,
+    ColumnProfile,
     DiscoveryConfig,
     DiscoveryResult,
     RelationshipInfo,
     TableInfo,
-    ValueFrequency,
 )
-from tick.pii import redact_value
+from tick.pii import redact_profile, scrub_text
+from tick.recommendations import constant_column_message, stale_data_message
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",
@@ -67,8 +68,6 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
-
-_SENSITIVE_GOV_CATEGORIES = frozenset({"ip_or_export_controlled", "commercial_sensitive"})
 
 _SERVER_INSTRUCTIONS = (
     "You are connected to the tick database & data-lake discovery MCP server. "
@@ -97,60 +96,38 @@ def redact_result_for_llm(result: DiscoveryResult) -> DiscoveryResult:
     """Return a deep copy of DiscoveryResult with PII, ITAR, and commercial values redacted.
 
     Also clears numeric distribution stats (mean/stddev/quantiles) and timestamps on sensitive
-    columns so raw pricing or DOB data cannot leak indirectly. Preserves `plant_isolation_key`
-    sample values (e.g. plant codes) so agents can still write accurate plant-scoped filters.
+    columns so raw pricing or DOB data cannot leak indirectly, masks PII inside the values of
+    every other column, and rewrites the quality messages that quote a value. Preserves
+    `plant_isolation_key` sample values (e.g. plant codes) so agents can still write accurate
+    plant-scoped filters.
     """
     cloned = result.model_copy(deep=True)
+    profiles: dict[tuple[str, str], ColumnProfile] = {}
     for tbl in cloned.tables:
         sensitive_cols: set[str] = set()
         for col in tbl.columns:
             prof = col.profile
             if prof is None:
                 continue
-            is_sensitive = False
-            if prof.pii_findings:
-                is_sensitive = True
-                prof.sample_values = [redact_value(v, prof.pii_findings) for v in prof.sample_values]
-                prof.top_values = [
-                    ValueFrequency(
-                        value=redact_value(vf.value, prof.pii_findings),
-                        count=vf.count,
-                        rate=vf.rate,
-                    )
-                    for vf in prof.top_values
-                ]
-                if prof.min_value is not None:
-                    prof.min_value = redact_value(prof.min_value, prof.pii_findings)
-                if prof.max_value is not None:
-                    prof.max_value = redact_value(prof.max_value, prof.pii_findings)
-            else:
-                sens_gov = [g for g in prof.governance_findings if g.category in _SENSITIVE_GOV_CATEGORIES]
-                if sens_gov:
-                    is_sensitive = True
-                    tag = f"[REDACTED:{sens_gov[0].category}]"
-                    prof.sample_values = [tag for _ in prof.sample_values]
-                    prof.top_values = [
-                        ValueFrequency(value=tag, count=vf.count, rate=vf.rate)
-                        for vf in prof.top_values
-                    ]
-                    if prof.min_value is not None:
-                        prof.min_value = tag
-                    if prof.max_value is not None:
-                        prof.max_value = tag
-
-            if is_sensitive:
+            profiles[(tbl.full_name, col.name)] = prof
+            if redact_profile(prof, redact_governance=True):
                 sensitive_cols.add(col.name.lower())
-                prof.mean = None
-                prof.stddev = None
-                prof.p25 = None
-                prof.p50 = None
-                prof.p75 = None
                 prof.freshness_max_timestamp = None
 
-        if sensitive_cols and tbl.recommendations:
+        if tbl.recommendations:
             for wm in tbl.recommendations.watermark_candidates:
-                if wm.column.lower() in sensitive_cols and wm.max_value is not None:
-                    wm.max_value = "[REDACTED]"
+                if wm.max_value is not None:
+                    wm.max_value = "[REDACTED]" if wm.column.lower() in sensitive_cols else scrub_text(wm.max_value)
+
+    # A snapshot's messages were written from the raw values.
+    for issue in [*cloned.quality_issues, *(i for tbl in cloned.tables for i in tbl.quality_issues)]:
+        prof = profiles.get((issue.table, issue.column or ""))
+        if prof is not None and issue.category == "constant_column":
+            issue.message = constant_column_message(issue.column or "", prof)
+        elif prof is not None and issue.category == "stale_data":
+            issue.message = stale_data_message(issue.column or "", prof)
+        else:
+            issue.message = scrub_text(issue.message)
     return cloned
 
 

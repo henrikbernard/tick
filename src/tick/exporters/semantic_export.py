@@ -19,6 +19,7 @@ from tick.exporters.gold_sql import (
     get_hierarchy_tables,
 )
 from tick.models import ColumnInfo, DiscoveryResult, RelationshipInfo, TableInfo
+from tick.pii import is_shareable_value
 from tick.snowflake import (
     deduplicate_snowflake_columns,
     deduplicate_snowflake_tables,
@@ -233,7 +234,7 @@ def _safe_sample_values(col: ColumnInfo, limit: int = 10) -> tuple[list[str], bo
     seen: set[str] = set()
     for vf in prof.top_values[:limit]:
         v = str(vf.value).strip()
-        if not v or "[REDACTED]" in v or len(v) > 80:
+        if not v or len(v) > 80 or not is_shareable_value(v):
             continue
         if v not in seen:
             seen.add(v)

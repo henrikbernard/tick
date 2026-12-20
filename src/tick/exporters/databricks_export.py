@@ -12,6 +12,7 @@ from tick.databricks import (
     sanitize_delta_column_name,
 )
 from tick.models import DiscoveryResult, TableInfo
+from tick.pii import is_shareable_value
 
 _SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -301,11 +302,9 @@ def render_lakeflow_pipeline_py(
                 and not col.profile.pii_findings
                 and not col.profile.governance_findings
             ):
-                vals = ", ".join(
-                    "'" + _spark_sql_str(v.value) + "'"
-                    for v in col.profile.top_values[: col.profile.distinct_count]
-                )
-                if vals:
+                domain = [v.value for v in col.profile.top_values[: col.profile.distinct_count]]
+                vals = ", ".join("'" + _spark_sql_str(v) + "'" for v in domain)
+                if vals and all(is_shareable_value(v) for v in domain):
                     expectations[f"valid_{cname}_domain"] = f"`{cname}` IN ({vals})"
 
         if tbl.telemetry_profile and tbl.telemetry_profile.quality_column:

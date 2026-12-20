@@ -6,6 +6,7 @@ import re
 
 from tick.models import (
     ColumnInfo,
+    ColumnProfile,
     PartitionCandidate,
     QualityIssue,
     RelationshipInfo,
@@ -48,6 +49,17 @@ CLUSTER_NAME_RE = re.compile(
 
 def _norm_ident(name: str) -> str:
     return re.sub(r"[\s\-]+", "_", name.strip())
+
+
+def constant_column_message(column: str, prof: ColumnProfile) -> str:
+    return f"Column '{column}' has only 1 distinct value ({prof.min_value})"
+
+
+def stale_data_message(column: str, prof: ColumnProfile) -> str:
+    if prof.freshness_age_hours is None:  # redacted: an age would give the date away
+        return f"Latest value in '{column}' is older than the staleness threshold"
+    days = prof.freshness_age_hours / 24.0
+    return f"Latest value in '{column}' is {days:.1f} days old ({prof.freshness_max_timestamp})"
 
 
 def _find_watermarks(table: TableInfo) -> list[WatermarkCandidate]:
@@ -419,20 +431,19 @@ def analyze_tables_and_quality(
                             category="constant_column",
                             table=tbl.full_name,
                             column=col.name,
-                            message=f"Column '{col.name}' has only 1 distinct value ({prof.min_value})",
+                            message=constant_column_message(col.name, prof),
                         )
                     )
                     penalty += 2
 
-            if prof.is_stale and prof.freshness_age_hours is not None:
-                days = prof.freshness_age_hours / 24.0
+            if prof.is_stale:
                 issues.append(
                     QualityIssue(
                         severity="medium",
                         category="stale_data",
                         table=tbl.full_name,
                         column=col.name,
-                        message=f"Latest value in '{col.name}' is {days:.1f} days old ({prof.freshness_max_timestamp})",
+                        message=stale_data_message(col.name, prof),
                     )
                 )
                 penalty += 8

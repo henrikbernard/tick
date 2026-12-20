@@ -328,7 +328,7 @@ def discover(
     exclude_table: list[str] = typer.Option([], "--exclude-table", help="Exclude table glob(s) (repeatable)."),
     no_views: bool = typer.Option(False, "--no-views", help="Skip views and materialized views."),
     no_pii: bool = typer.Option(False, "--no-pii", help="Disable PII heuristic scanning."),
-    redact_pii: bool = typer.Option(False, "--redact-pii", help="Mask sample/top values on PII-flagged columns."),
+    redact_pii: bool = typer.Option(False, "--redact-pii", help="Mask PII in sample/top/min/max values, in every column."),
     no_infer_rels: bool = typer.Option(False, "--no-infer-relationships", help="Disable automatic FK/join inference."),
     stale_days: int = typer.Option(30, "--stale-days", min=0, help="Flag timestamp columns older than N days as stale."),
     max_tables: Optional[int] = typer.Option(None, "--max-tables", min=0, help="Cap total number of tables/views inspected."),
