@@ -1,0 +1,22 @@
+{
+  "name": "tick",
+  "version": "0.8.0",
+  "description": "Universal database & data-lake discovery, lineage, PII/ITAR governance, multi-plant harmonization, and Databricks/Snowflake/dbt code generation via MCP.",
+  "author": {
+    "name": "tick contributors"
+  },
+  "homepage": "https://github.com/henrikbernard/tick",
+  "repository": "https://github.com/henrikbernard/tick",
+  "license": "MIT",
+  "keywords": [
+    "database",
+    "data-engineering",
+    "mcp",
+    "databricks",
+    "snowflake",
+    "dbt",
+    "lineage",
+    "pii",
+    "governance"
+  ]
+}

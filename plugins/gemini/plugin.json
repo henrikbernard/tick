@@ -1,0 +1,12 @@
+{
+  "name": "tick",
+  "author": {
+    "name": "tick contributors",
+    "url": "https://github.com/henrikbernard/tick"
+  },
+  "homepage": "https://github.com/henrikbernard/tick",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/henrikbernard/tick"
+  }
+}

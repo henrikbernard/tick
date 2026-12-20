@@ -10,11 +10,15 @@ without unrestricted raw database access.
 from __future__ import annotations
 
 import fnmatch
+import hmac
 import json
 import re
 import sys
-from collections import deque
+import threading
+import uuid
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, TextIO
 from urllib.parse import quote, unquote, urlparse
@@ -49,13 +53,14 @@ from tick.exporters import (
 from tick.harmonize import harmonize_snapshots
 from tick.models import (
     ColumnInfo,
+    ColumnProfile,
     DiscoveryConfig,
     DiscoveryResult,
     RelationshipInfo,
     TableInfo,
-    ValueFrequency,
 )
-from tick.pii import redact_value
+from tick.pii import redact_profile, scrub_text
+from tick.recommendations import constant_column_message, stale_data_message
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",
@@ -63,8 +68,6 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
-
-_SENSITIVE_GOV_CATEGORIES = frozenset({"ip_or_export_controlled", "commercial_sensitive"})
 
 _SERVER_INSTRUCTIONS = (
     "You are connected to the tick database & data-lake discovery MCP server. "
@@ -93,60 +96,38 @@ def redact_result_for_llm(result: DiscoveryResult) -> DiscoveryResult:
     """Return a deep copy of DiscoveryResult with PII, ITAR, and commercial values redacted.
 
     Also clears numeric distribution stats (mean/stddev/quantiles) and timestamps on sensitive
-    columns so raw pricing or DOB data cannot leak indirectly. Preserves `plant_isolation_key`
-    sample values (e.g. plant codes) so agents can still write accurate plant-scoped filters.
+    columns so raw pricing or DOB data cannot leak indirectly, masks PII inside the values of
+    every other column, and rewrites the quality messages that quote a value. Preserves
+    `plant_isolation_key` sample values (e.g. plant codes) so agents can still write accurate
+    plant-scoped filters.
     """
     cloned = result.model_copy(deep=True)
+    profiles: dict[tuple[str, str], ColumnProfile] = {}
     for tbl in cloned.tables:
         sensitive_cols: set[str] = set()
         for col in tbl.columns:
             prof = col.profile
             if prof is None:
                 continue
-            is_sensitive = False
-            if prof.pii_findings:
-                is_sensitive = True
-                prof.sample_values = [redact_value(v, prof.pii_findings) for v in prof.sample_values]
-                prof.top_values = [
-                    ValueFrequency(
-                        value=redact_value(vf.value, prof.pii_findings),
-                        count=vf.count,
-                        rate=vf.rate,
-                    )
-                    for vf in prof.top_values
-                ]
-                if prof.min_value is not None:
-                    prof.min_value = redact_value(prof.min_value, prof.pii_findings)
-                if prof.max_value is not None:
-                    prof.max_value = redact_value(prof.max_value, prof.pii_findings)
-            else:
-                sens_gov = [g for g in prof.governance_findings if g.category in _SENSITIVE_GOV_CATEGORIES]
-                if sens_gov:
-                    is_sensitive = True
-                    tag = f"[REDACTED:{sens_gov[0].category}]"
-                    prof.sample_values = [tag for _ in prof.sample_values]
-                    prof.top_values = [
-                        ValueFrequency(value=tag, count=vf.count, rate=vf.rate)
-                        for vf in prof.top_values
-                    ]
-                    if prof.min_value is not None:
-                        prof.min_value = tag
-                    if prof.max_value is not None:
-                        prof.max_value = tag
-
-            if is_sensitive:
+            profiles[(tbl.full_name, col.name)] = prof
+            if redact_profile(prof, redact_governance=True):
                 sensitive_cols.add(col.name.lower())
-                prof.mean = None
-                prof.stddev = None
-                prof.p25 = None
-                prof.p50 = None
-                prof.p75 = None
                 prof.freshness_max_timestamp = None
 
-        if sensitive_cols and tbl.recommendations:
+        if tbl.recommendations:
             for wm in tbl.recommendations.watermark_candidates:
-                if wm.column.lower() in sensitive_cols and wm.max_value is not None:
-                    wm.max_value = "[REDACTED]"
+                if wm.max_value is not None:
+                    wm.max_value = "[REDACTED]" if wm.column.lower() in sensitive_cols else scrub_text(wm.max_value)
+
+    # A snapshot's messages were written from the raw values.
+    for issue in [*cloned.quality_issues, *(i for tbl in cloned.tables for i in tbl.quality_issues)]:
+        prof = profiles.get((issue.table, issue.column or ""))
+        if prof is not None and issue.category == "constant_column":
+            issue.message = constant_column_message(issue.column or "", prof)
+        elif prof is not None and issue.category == "stale_data":
+            issue.message = stale_data_message(issue.column or "", prof)
+        else:
+            issue.message = scrub_text(issue.message)
     return cloned
 
 
@@ -1717,6 +1698,443 @@ class TickMcpServer:
                     _write_json_line(out_stream, response)
         except BrokenPipeError:
             return
+
+
+    def create_http_server(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+        public_url: str | None = None,
+        allowed_origins: tuple[str, ...] = ("https://chatgpt.com", "https://chat.openai.com"),
+    ) -> ThreadingHTTPServer:
+        """Create a Streamable HTTP MCP + OpenAPI REST server (for ChatGPT & remote MCP clients)."""
+        server_ref = self
+        lock = threading.Lock()
+        sessions: OrderedDict[str, None] = OrderedDict()
+        max_sessions = 1000
+        public_url_ref: list[str] = [(public_url or f"http://{host}:{port}").rstrip("/")]
+        max_body_bytes = 4 * 1024 * 1024
+
+        def _is_allowed_origin(origin: str) -> bool:
+            if "*" in allowed_origins or origin in allowed_origins:
+                return True
+            try:
+                p = urlparse(origin)
+                if p.scheme in {"http", "https"} and p.hostname in {"localhost", "127.0.0.1", "::1"}:
+                    return True
+            except ValueError:
+                pass
+            return False
+
+        def _read_chunked(rfile: Any) -> bytes:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                size_line = rfile.readline(65536)
+                if not size_line:
+                    raise ValueError("Unexpected EOF in chunked body")
+                size_str = size_line.split(b";", 1)[0].strip()
+                chunk_size = int(size_str, 16)
+                if chunk_size < 0:
+                    raise ValueError("Negative chunk size")
+                if chunk_size == 0:
+                    while True:
+                        trailer = rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                total += chunk_size
+                if total > max_body_bytes:
+                    raise OverflowError("Request body too large")
+                data = rfile.read(chunk_size)
+                if len(data) != chunk_size:
+                    raise ValueError("Truncated chunk in chunked body")
+                chunks.append(data)
+                crlf = rfile.readline(4)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("Malformed chunk terminator")
+            return b"".join(chunks)
+
+        rest_post_routes: dict[str, str] = {
+            "/api/v1/overview": "get_overview",
+            "/api/v1/tables/list": "list_tables",
+            "/api/v1/tables/describe": "describe_table",
+            "/api/v1/columns/search": "search_columns",
+            "/api/v1/relationships": "get_relationships",
+            "/api/v1/lineage": "get_lineage",
+            "/api/v1/governance": "get_governance_report",
+            "/api/v1/code/generate": "generate_code",
+            "/api/v1/diff": "diff_sources",
+            "/api/v1/harmonize": "harmonize_sources",
+        }
+
+        class _TickMcpHttpHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # pragma: no cover - silence noisy access logs
+                return
+
+            def _cors_headers(self) -> dict[str, str]:
+                origin = self.headers.get("Origin")
+                if origin and _is_allowed_origin(origin):
+                    return {
+                        "Access-Control-Allow-Origin": origin,
+                        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+                        "Access-Control-Expose-Headers": "Mcp-Session-Id",
+                        "Vary": "Origin",
+                    }
+                return {}
+
+            def _check_origin(self) -> bool:
+                origin = self.headers.get("Origin")
+                if origin and not _is_allowed_origin(origin):
+                    self._send_json(403, {"error": f"Forbidden: disallowed Origin '{origin}'"})
+                    return False
+                return True
+
+            def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in self._cors_headers().items():
+                    self.send_header(k, v)
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                for k, v in self._cors_headers().items():
+                    self.send_header(k, v)
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+
+            def _check_auth(self) -> bool:
+                if not auth_token:
+                    return True
+                header = self.headers.get("Authorization", "")
+                if not header.startswith("Bearer "):
+                    self._send_json(
+                        401,
+                        {"error": "Unauthorized: missing Bearer token"},
+                        {"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+                provided = header[len("Bearer "):].strip()
+                if not hmac.compare_digest(provided, auth_token):
+                    self._send_json(
+                        401,
+                        {"error": "Unauthorized: invalid Bearer token"},
+                        {"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+                return True
+
+            def _read_json_body(self) -> tuple[Any, bool]:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    try:
+                        raw = _read_chunked(self.rfile)
+                    except OverflowError:
+                        self._send_json(413, {"error": "Request body too large"})
+                        return None, False
+                    except ValueError as exc:
+                        self._send_json(400, _jsonrpc_error(None, -32700, f"Malformed chunked body: {exc}"))
+                        return None, False
+                    if not raw:
+                        return {}, True
+                    try:
+                        return json.loads(raw.decode("utf-8")), True
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        self._send_json(400, _jsonrpc_error(None, -32700, f"Parse error: {exc}"))
+                        return None, False
+
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    return {}, True
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length header"})
+                    return None, False
+                if length < 0 or length > max_body_bytes:
+                    self._send_json(413, {"error": "Request body too large"})
+                    return None, False
+                if length == 0:
+                    return {}, True
+                raw = self.rfile.read(length)
+                try:
+                    return json.loads(raw.decode("utf-8")), True
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._send_json(400, _jsonrpc_error(None, -32700, f"Parse error: {exc}"))
+                    return None, False
+
+            def do_OPTIONS(self) -> None:
+                if not self._check_origin():
+                    return
+                self._send_empty(204)
+
+            def do_GET(self) -> None:
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                if path == "/health":
+                    with lock:
+                        src_cnt = len(server_ref.sources)
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "server": server_ref.server_name,
+                            "version": server_ref.server_version,
+                            "transport": "streamable-http",
+                            "sources_loaded": src_cnt,
+                            "pii_redaction_active": not server_ref.allow_raw_pii,
+                        },
+                    )
+                    return
+                if not self._check_origin():
+                    return
+                if path == "/openapi.json":
+                    spec = build_openapi_spec(server_url=public_url_ref[0], require_auth=bool(auth_token))
+                    self._send_json(200, spec)
+                    return
+                if path == "/mcp":
+                    self._send_empty(405, {"Allow": "POST, DELETE"})
+                    return
+                if path == "/api/v1/sources":
+                    if not self._check_auth():
+                        return
+                    with lock:
+                        res = server_ref.call_tool("list_sources", {})
+                    self._send_rest_tool_result(res)
+                    return
+                self._send_json(404, {"error": f"Not found: {path}"})
+
+            def do_DELETE(self) -> None:
+                if not self._check_origin():
+                    return
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                if path != "/mcp":
+                    self._send_json(404, {"error": f"Not found: {path}"})
+                    return
+                if not self._check_auth():
+                    return
+                sid = self.headers.get("Mcp-Session-Id")
+                with lock:
+                    if sid and sid in sessions:
+                        sessions.pop(sid, None)
+                        self._send_empty(200)
+                        return
+                self._send_json(404, {"error": "Unknown or missing Mcp-Session-Id"})
+
+            def do_POST(self) -> None:
+                if not self._check_origin():
+                    return
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                if not self._check_auth():
+                    return
+
+                if path == "/mcp":
+                    self._handle_mcp_post()
+                    return
+
+                tool_name = rest_post_routes.get(path)
+                if tool_name is not None:
+                    parsed, ok = self._read_json_body()
+                    if not ok:
+                        return
+                    if not isinstance(parsed, dict):
+                        self._send_json(400, {"error": "Request body must be a JSON object"})
+                        return
+                    with lock:
+                        res = server_ref.call_tool(tool_name, parsed)
+                    self._send_rest_tool_result(res)
+                    return
+
+                self._send_json(404, {"error": f"Not found: {path}"})
+
+            def _send_rest_tool_result(self, res: dict[str, Any]) -> None:
+                text = res["content"][0]["text"]
+                if res.get("isError"):
+                    self._send_json(400, {"error": text})
+                    return
+                try:
+                    decoded = json.loads(text)
+                except json.JSONDecodeError:
+                    decoded = {"text": text}
+                self._send_json(200, decoded)
+
+            def _handle_mcp_post(self) -> None:
+                parsed, ok = self._read_json_body()
+                if not ok:
+                    return
+
+                sid = self.headers.get("Mcp-Session-Id")
+                is_init = isinstance(parsed, dict) and parsed.get("method") == "initialize"
+                if sid and not is_init:
+                    with lock:
+                        if sid not in sessions:
+                            self._send_json(404, _jsonrpc_error(None, -32001, "Session not found"))
+                            return
+                        sessions.move_to_end(sid)
+
+                extra_headers: dict[str, str] = {}
+                with lock:
+                    if isinstance(parsed, list):
+                        if not parsed:
+                            self._send_json(400, _jsonrpc_error(None, -32600, "Invalid Request: empty batch"))
+                            return
+                        responses = []
+                        for item in parsed:
+                            r = server_ref.handle_message(item)
+                            if r is not None:
+                                responses.append(r)
+                        if not responses:
+                            self._send_empty(202)
+                            return
+                        self._send_json(200, responses)
+                        return
+
+                    response = server_ref.handle_message(parsed)
+                    if is_init and response and "result" in response:
+                        new_sid = uuid.uuid4().hex
+                        sessions[new_sid] = None
+                        while len(sessions) > max_sessions:
+                            sessions.popitem(last=False)
+                        extra_headers["Mcp-Session-Id"] = new_sid
+
+                if response is None:
+                    self._send_empty(202, extra_headers)
+                else:
+                    self._send_json(200, response, extra_headers)
+
+        httpd = ThreadingHTTPServer((host, port), _TickMcpHttpHandler)
+        httpd.daemon_threads = True
+        if not public_url:
+            bound_host, bound_port = httpd.server_address[:2]
+            public_url_ref[0] = f"http://{bound_host}:{bound_port}"
+        return httpd
+
+    def serve_http(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+        public_url: str | None = None,
+        stderr: TextIO | None = None,
+    ) -> None:
+        """Run the blocking Streamable HTTP MCP + OpenAPI REST server."""
+        err = stderr or sys.stderr
+        httpd = self.create_http_server(
+            host=host,
+            port=port,
+            auth_token=auth_token,
+            public_url=public_url,
+        )
+        bound_host, bound_port = httpd.server_address[:2]
+        base = (public_url or f"http://{bound_host}:{bound_port}").rstrip("/")
+        print(f"[tick-mcp] Streamable HTTP MCP endpoint: {base}/mcp", file=err, flush=True)
+        print(f"[tick-mcp] OpenAPI 3.1 schema (ChatGPT Actions): {base}/openapi.json", file=err, flush=True)
+        print(f"[tick-mcp] Health check: {base}/health", file=err, flush=True)
+        if not auth_token and bound_host not in {"127.0.0.1", "localhost", "::1"}:
+            print(
+                "[tick-mcp] WARNING: Listening on non-loopback interface without --auth-token / TICK_MCP_AUTH_TOKEN!",
+                file=err,
+                flush=True,
+            )
+        try:
+            httpd.serve_forever()
+        finally:
+            httpd.server_close()
+
+
+def build_openapi_spec(
+    server_url: str = "http://127.0.0.1:8765",
+    require_auth: bool = True,
+) -> dict[str, Any]:
+    """Build an OpenAPI 3.1.0 schema exposing tick's read-only tools for ChatGPT Custom GPT Actions."""
+    dummy = TickMcpServer(allow_live_discovery=False)
+    tools_by_name = {t["name"]: t for t in dummy.list_tools()}
+
+    def _post_op(op_id: str, tool_name: str, summary: str) -> dict[str, Any]:
+        schema = tools_by_name[tool_name]["inputSchema"]
+        return {
+            "post": {
+                "operationId": op_id,
+                "summary": summary,
+                "description": tools_by_name[tool_name]["description"],
+                "requestBody": {
+                    "required": bool(schema.get("required")),
+                    "content": {"application/json": {"schema": schema}},
+                },
+                "responses": {
+                    "200": {
+                        "description": "Successful JSON response",
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    },
+                    "400": {
+                        "description": "Invalid parameters or source/table lookup error",
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    },
+                },
+            }
+        }
+
+    paths: dict[str, Any] = {
+        "/api/v1/sources": {
+            "get": {
+                "operationId": "listSources",
+                "summary": "List loaded tick discovery sources",
+                "description": tools_by_name["list_sources"]["description"],
+                "responses": {
+                    "200": {
+                        "description": "Loaded sources and security policy",
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    }
+                },
+            }
+        },
+        "/api/v1/overview": _post_op("getOverview", "get_overview", "Get database/file-lake overview and alerts"),
+        "/api/v1/tables/list": _post_op("listTables", "list_tables", "Filter and list discovered tables/views"),
+        "/api/v1/tables/describe": _post_op("describeTable", "describe_table", "Get full table profile & column stats"),
+        "/api/v1/columns/search": _post_op("searchColumns", "search_columns", "Search columns across all tables"),
+        "/api/v1/relationships": _post_op("getRelationships", "get_relationships", "Inspect FKs and shortest join paths"),
+        "/api/v1/lineage": _post_op("getLineage", "get_lineage", "Trace upstream and downstream lineage"),
+        "/api/v1/governance": _post_op("getGovernanceReport", "get_governance_report", "Get PII, ITAR, CDC & quality report"),
+        "/api/v1/code/generate": _post_op("generateCode", "generate_code", "Render Databricks/Snowflake/dbt/Contract code"),
+        "/api/v1/diff": _post_op("diffSources", "diff_sources", "Diff two loaded snapshots for schema drift"),
+        "/api/v1/harmonize": _post_op("harmonizeSources", "harmonize_sources", "Harmonize schemas across multiple plants"),
+    }
+
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "tick Database & Data-Lake Discovery API",
+            "version": __version__,
+            "description": (
+                "Read-only schema, lineage, verified join-path, PII/governance, and Databricks/Snowflake/dbt "
+                "code-generation API powered by tick. PII, ITAR, and commercial-sensitive values are redacted by default."
+            ),
+        },
+        "servers": [{"url": server_url.rstrip("/")}],
+        "paths": paths,
+    }
+    if require_auth:
+        spec["components"] = {
+            "securitySchemes": {
+                "BearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                }
+            }
+        }
+        spec["security"] = [{"BearerAuth": []}]
+    return spec
 
 
 def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:

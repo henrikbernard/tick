@@ -1,0 +1,14 @@
+{
+  "name": "tick",
+  "version": "0.8.0",
+  "description": "Universal database & data-lake discovery, lineage, PII/ITAR governance, multi-plant harmonization, and Databricks/Snowflake/dbt code generation via MCP.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "tick": {
+      "command": "tick",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

@@ -158,6 +158,7 @@ tick mcp --snapshot ohio=./ohio-discovery/snapshot.json --print-config
 `tick` ships with a built-in, zero-extra-dependency **Model Context Protocol (MCP)** stdio server so AI coding and analytics agents can inspect discovered schemas, lineage, verified join paths, PII/governance rules, diffs, multi-plant harmonization, and generated Databricks/Snowflake/dbt code—without unrestricted raw database access.
 
 * **Security-first defaults:** PII, ITAR/IP, and commercial-sensitive sample/top/min/max values are automatically redacted (even for unredacted snapshots) unless `--allow-raw-pii` is passed; `plant_isolation_key` values stay visible for filtering. When `--snapshot` or `--target` is passed, live discovery is locked off by default (`--allow-live-discovery` to opt in).
+  * Redaction covers flagged columns and also PII inside the values of any other column (an e-mail address or a card number in a `notes` field). Names, street addresses and dates of birth inside free text have no recognizable form and are **not** masked; leave such tables out with `--exclude-table` if that matters.
 * **Tools (11 read-only + 2 opt-in live):** `list_sources`, `get_overview`, `list_tables`, `describe_table`, `search_columns`, `get_relationships` (with shortest BFS join-path finder), `get_lineage`, `get_governance_report`, `generate_code` (21 Databricks/Snowflake/dbt/Contract/Semantic/Markdown artifacts), `diff_sources`, `harmonize_sources`, plus `load_snapshot` and `discover_source`.
 * **Resources & Prompts:** `tick://sources`, `tick://sources/<name>/{overview,report.md,governance,lineage}`, `tick://sources/{source}/tables/{table}`, plus guided prompts (`migration_plan`, `sql_query_assistant`, `governance_audit`, `multi_plant_harmonization`).
 
@@ -165,6 +166,33 @@ Generate a ready-to-paste client configuration snippet with:
 
 ```bash
 tick mcp --snapshot ./ohio-discovery/snapshot.json --print-config
+```
+
+Or run the **Streamable HTTP MCP + OpenAPI 3.1 REST server** (for ChatGPT Remote MCP Connectors & Custom GPT Actions):
+
+```bash
+export TICK_MCP_AUTH_TOKEN="replace-with-strong-random-token"
+tick mcp --transport http --host 127.0.0.1 --port 8765 --snapshot ohio=./ohio-discovery/snapshot.json
+```
+
+---
+
+## AI Plugins & Extensions (Claude, ChatGPT, Gemini)
+
+Ready-to-install plugin bundles live under [`plugins/`](plugins/) and can be customized for your snapshots or hosted URL with `tick plugin`:
+
+| Platform | Bundle Path | What's Included | Quick Install |
+|---|---|---|---|
+| **Claude** (Claude Code & Claude Desktop) | [`plugins/claude/`](plugins/claude/) | `.claude-plugin/plugin.json`, `.mcp.json`, `claude_desktop_config.json`, `tick-discovery` Skill, `/tick:tick-{discover,audit,harmonize}` commands | `claude --plugin-dir ./plugins/claude` |
+| **Gemini & Antigravity** | [`plugins/gemini/`](plugins/gemini/) | `gemini-extension.json`, `plugin.json`, `mcp_config.json`, `GEMINI.md`, `rules/AGENTS.md`, `tick-discovery` Skill, TOML slash commands | `gemini extensions install ./plugins/gemini` (or copy into `.agents/plugins/tick/`) |
+| **ChatGPT & Codex CLI** | [`plugins/chatgpt/`](plugins/chatgpt/) | `connector_config.json` (Streamable HTTP `/mcp`), `openapi.json` (OpenAPI 3.1 Custom GPT Actions), `gpt_instructions.md`, `codex_config.toml` | Start `tick mcp --transport http` and connect `/mcp` or import `openapi.json` |
+
+Generate custom bundles pre-wired with your own snapshots or hosted HTTPS URL:
+
+```bash
+tick plugin --platform all -o ./my-plugins \
+  --snapshot ohio=./ohio-discovery/snapshot.json \
+  --server-url https://tick.example.com
 ```
 
 ---

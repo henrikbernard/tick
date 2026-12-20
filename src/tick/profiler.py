@@ -17,7 +17,14 @@ from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
 from tick.dialects import DialectAdapter, safe_rollback
 from tick.models import ColumnInfo, ColumnProfile, DiscoveryConfig, TableInfo, ValueFrequency
-from tick.pii import detect_governance, detect_pii, redact_value
+from tick.pii import (
+    MAX_VALUE_CHARS,
+    cut_text,
+    detect_governance,
+    detect_pii,
+    redact_profile,
+    scrub_text,
+)
 
 VALUE_SAMPLE_LIMIT = 2000
 _TAG_HINT_RE = re.compile(
@@ -112,7 +119,7 @@ def _to_datetime_utc(val: Any) -> datetime | None:
     return None
 
 
-def _stringify(val: Any, max_len: int = 120) -> str:
+def _stringify(val: Any, max_len: int = MAX_VALUE_CHARS) -> str:
     if isinstance(val, (bytes, bytearray, memoryview)):
         b = bytes(val)
         return f"<binary:{len(b)}B>"
@@ -327,9 +334,9 @@ def _profile_single_table(
             read_uncommitted=config.read_uncommitted,
             query_timeout_seconds=config.query_timeout_seconds,
         )
-        err_msg = f"Profiling query failed: {type(exc).__name__}: {str(exc)[:180]}"
+        err_msg = f"Profiling query failed: {type(exc).__name__}: {cut_text(str(exc), 180)}"
         for col in tbl.columns:
-            col.profile = ColumnProfile(profile_error=err_msg)
+            col.profile = ColumnProfile(profile_error=scrub_text(err_msg) if config.redact_pii else err_msg)
         return artifacts
 
     if used_tablesample:
@@ -509,27 +516,13 @@ def _profile_single_table(
 
         top_values: list[ValueFrequency] = []
         for val_str, cnt in counter.most_common(config.top_k):
-            display = redact_value(val_str, pii_findings) if config.redact_pii else val_str
             top_values.append(
                 ValueFrequency(
-                    value=display,
+                    value=val_str,
                     count=cnt,
                     rate=round(cnt / non_null_n, 4) if non_null_n > 0 else 0.0,
                 )
             )
-
-        sample_display = [
-            redact_value(v, pii_findings) if config.redact_pii else v
-            for v in list(dict.fromkeys(str_vals))[:5]
-        ]
-
-        if config.redact_pii and pii_findings:
-            if min_val is not None:
-                min_val = redact_value(min_val, pii_findings)
-            if max_val is not None:
-                max_val = redact_value(max_val, pii_findings)
-            if freshness_max_ts is not None:
-                freshness_max_ts = redact_value(freshness_max_ts, pii_findings)
 
         col.profile = ColumnProfile(
             sample_size=profile_base,
@@ -550,13 +543,15 @@ def _profile_single_table(
             max_length=max_len,
             avg_length=avg_len,
             top_values=top_values,
-            sample_values=sample_display,
+            sample_values=list(dict.fromkeys(str_vals))[:5],
             freshness_max_timestamp=freshness_max_ts,
             freshness_age_hours=freshness_age_hours,
             is_stale=is_stale,
             pii_findings=pii_findings,
             governance_findings=gov_findings,
         )
+        if config.redact_pii:
+            redact_profile(col.profile)
 
     return artifacts
 
@@ -608,9 +603,9 @@ def profile_tables(
                         conn, adapter, tbl, default_schema, config, effective_sample, now_utc
                     )
             except Exception as exc:
-                err_msg = f"Worker profiling failed: {type(exc).__name__}: {str(exc)[:180]}"
+                err_msg = f"Worker profiling failed: {type(exc).__name__}: {cut_text(str(exc), 180)}"
                 for col in tbl.columns:
-                    col.profile = ColumnProfile(profile_error=err_msg)
+                    col.profile = ColumnProfile(profile_error=scrub_text(err_msg) if config.redact_pii else err_msg)
                 return ProfileArtifacts()
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:

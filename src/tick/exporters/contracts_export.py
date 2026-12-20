@@ -15,6 +15,7 @@ from tick.databricks import (
     sanitize_delta_column_name,
 )
 from tick.models import CanonicalType, DiscoveryResult
+from tick.pii import is_shareable_value
 from tick.snowflake import (
     deduplicate_snowflake_columns,
     deduplicate_snowflake_tables,
@@ -142,6 +143,7 @@ def render_dqx_yaml(
                 and 2 <= (prof.distinct_count or 0) <= 10
                 and prof.null_rate < 0.05
                 and len(prof.top_values) >= (prof.distinct_count or 0)
+                and all(is_shareable_value(v.value) for v in prof.top_values[: prof.distinct_count])
             ):
                 allowed = [v.value for v in prof.top_values[: prof.distinct_count]]
                 checks.append(
